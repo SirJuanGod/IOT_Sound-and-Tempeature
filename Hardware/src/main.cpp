@@ -7,14 +7,13 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include "mpu6050.h"
-#include "dht22.h"
 #include "led_control.h"
 
 #define TAG "MAIN"
 
 // ─── WiFi / MQTT config ──────────────────────────────────────────────────────
-#define WIFI_SSID       "******"
-#define WIFI_PASSWORD   "******"
+#define WIFI_SSID       "Herrera"
+#define WIFI_PASSWORD   "sebastian"
 
 #define MQTT_BROKER     "broker.hivemq.com"
 #define MQTT_PORT       1883
@@ -22,36 +21,23 @@
 #define MQTT_PASSWORD   ""
 #define MQTT_CLIENT_ID  "esp32_iot_node"
 
-#define TOPIC_SUB_DB    "lab_iot_g02/sound/db"
-#define TOPIC_PUB_TEMP  "lab_iot_g02/sensor/temp"
-#define TOPIC_PUB_HUM   "lab_iot_g02/sensor/humidity"
-#define TOPIC_PUB_MPU   "lab_iot_g02/sensor/mpu"
+#define TOPIC_SUB_DB    "usc/iot/g06/read/device/db"
+#define TOPIC_PUB_MPU   "usc/iot/g06/read/device/mpu"
 
 #define MQTT_RECONNECT_MS 5000
 // ─────────────────────────────────────────────────────────────────────────────
 
 // ─── Queue message types ──────────────────────────────────────────────────────
 typedef struct {
-    float temperature;
-    float humidity;
-} dht_msg_t;
-
-typedef struct {
     float ax, ay, az;
     float gx, gy, gz;
 } mpu_msg_t;
 
-// Queues — depth 4: absorbs bursts without blocking the sensor tasks
-static QueueHandle_t queue_dht;   // dht_msg_t
-static QueueHandle_t queue_mpu;   // mpu_msg_t
-
-// Semaphore for LED task (driven by incoming MQTT dB value)
-static SemaphoreHandle_t sem_led;
-// ─────────────────────────────────────────────────────────────────────────────
+// Queues
+static QueueHandle_t queue_mpu;
 
 // Sensor instances
 static MPU6050      mpu;
-static DHT22        dht;
 static LED_Control  led;
 
 // MQTT / WiFi
@@ -91,10 +77,6 @@ static void wifi_connect(void) {
 }
 
 // ─── task_mqtt ────────────────────────────────────────────────────────────────
-// Publica INMEDIATAMENTE cuando hay datos en las colas.
-// mqtt_client.loop() se llama en cada iteración para recibir mensajes entrantes.
-//
-// Priority: 4 | Core: 0 | Stack: 6 KB
 static void task_mqtt(void *arg) {
     wifi_connect();
 
@@ -103,13 +85,11 @@ static void task_mqtt(void *arg) {
     mqtt_client.setKeepAlive(60);
 
     while (1) {
-        // ── Reconexión WiFi ───────────────────────────────────────────────────
         if (WiFi.status() != WL_CONNECTED) {
             ESP_LOGW(TAG, "WiFi lost, reconnecting…");
             wifi_connect();
         }
 
-        // ── Reconexión MQTT ───────────────────────────────────────────────────
         if (!mqtt_client.connected()) {
             ESP_LOGI(TAG, "Connecting MQTT %s:%d…", MQTT_BROKER, MQTT_PORT);
             bool ok = (strlen(MQTT_USER) > 0)
@@ -127,23 +107,7 @@ static void task_mqtt(void *arg) {
             }
         }
 
-        // ── Procesar mensajes entrantes (recepción dB) ────────────────────────
         mqtt_client.loop();
-
-        // ── Publicar DHT22 si hay dato nuevo en la cola ───────────────────────
-        dht_msg_t dht_msg;
-        if (xQueueReceive(queue_dht, &dht_msg, 0) == pdTRUE) {
-            char buf[16];
-
-            snprintf(buf, sizeof(buf), "%.1f", dht_msg.temperature);
-            mqtt_client.publish(TOPIC_PUB_TEMP, buf);
-
-            snprintf(buf, sizeof(buf), "%.1f", dht_msg.humidity);
-            mqtt_client.publish(TOPIC_PUB_HUM, buf);
-
-            ESP_LOGI(TAG, "MQTT → T=%.1f°C H=%.1f%%",
-                     dht_msg.temperature, dht_msg.humidity);
-        }
 
         // ── Publicar MPU6050 si hay dato nuevo en la cola ─────────────────────
         mpu_msg_t mpu_msg;
@@ -158,23 +122,21 @@ static void task_mqtt(void *arg) {
             ESP_LOGI(TAG, "MQTT → MPU %s", buf);
         }
 
-        // Cede CPU brevemente; suficiente para no saturar el broker
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
 // ─── Sensor tasks ─────────────────────────────────────────────────────────────
 
-// Priority: 5 | Core: 1 | Stack: 4 KB
-// Encola cada lectura inmediatamente — task_mqtt la publica sin esperar timer
 static void task_mpu(void *arg) {
     mpu_msg_t last = {0};
+    
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        if (mpu.read(&mpu) == 0) {
+        /* Leer MPU6050 (no bloqueante) */
+        if (mpu6050_read(&mpu) == 0) {
             mpu_msg_t msg = {mpu.ax, mpu.ay, mpu.az, mpu.gx, mpu.gy, mpu.gz};
 
-            // Solo encola si hubo cambio mayor a 0.05 g en algún eje
+            /* Solo encolar si hay cambio significativo */
             if (fabsf(msg.ax - last.ax) > 0.05f ||
                 fabsf(msg.ay - last.ay) > 0.05f ||
                 fabsf(msg.az - last.az) > 0.05f) {
@@ -182,41 +144,35 @@ static void task_mpu(void *arg) {
                 last = msg;
             }
         }
+        
+        /* Pequeña pausa para no saturar I2C */
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 
-// Priority: 3 | Core: 1 | Stack: 2 KB
-static void task_dht(void *arg) {
-    vTaskDelay(pdMS_TO_TICKS(1000));
-
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(2000));  // DHT22 necesita mínimo 2 s entre lecturas
-
-        if (dht.read(&dht) == 0) {
-            dht_msg_t msg = { dht.temperature, dht.humidity };
-            xQueueOverwrite(queue_dht, &msg);
-
-            ESP_LOGI(TAG, "DHT22: T=%.1f°C H=%.1f%%", dht.temperature, dht.humidity);
-        } else {
-            ESP_LOGW(TAG, "DHT22 error, status=%d", dht.status);
-        }
-    }
-}
-
-// Priority: 2 | Core: 1 | Stack: 2 KB
 static void task_led(void *arg) {
+    uint8_t led_state = 0;
+
     while (1) {
-        if (xSemaphoreTake(sem_led, portMAX_DELAY) == pdTRUE) {
-            led_control_set_level(&led, current_db_level);
-            ESP_LOGI(TAG, "LED: %d dB", current_db_level);
-        }
+        uint8_t db = current_db_level;
+
+        uint32_t half_ms = (db >= 120) ? 50 : 800 - ((uint32_t)db * 750 / 120);
+        if (half_ms < 50)  half_ms = 50;
+        if (half_ms > 800) half_ms = 800;
+
+        led_state ^= 1;
+        gpio_set_level(GPIO_NUM_2, led_state);
+
+        ESP_LOGD(TAG, "LED blink: %d dB → half-period %lu ms", db, half_ms);
+
+        vTaskDelay(pdMS_TO_TICKS(half_ms));
     }
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 void sound_intensity_update(uint8_t db_value) {
     current_db_level = db_value;
-    xSemaphoreGive(sem_led);
+    ESP_LOGI(TAG, "dB level updated: %d", db_value);
 }
 
 // ─── Arduino setup ────────────────────────────────────────────────────────────
@@ -235,33 +191,27 @@ void setup(void) {
         gpio_set_level(GPIO_NUM_2, 0); vTaskDelay(pdMS_TO_TICKS(200));
     }
 
-    ESP_LOGI(TAG, "=== IoT Sound & Temperature System ===");
+    ESP_LOGI(TAG, "=== IoT Motion System (MPU6050 only) ===");
 
-    // Colas (profundidad 1 con xQueueOverwrite = siempre el dato más reciente)
-    queue_dht = xQueueCreate(1, sizeof(dht_msg_t));
+    // Crear cola para MPU
     queue_mpu = xQueueCreate(1, sizeof(mpu_msg_t));
-    sem_led   = xSemaphoreCreateBinary();
 
-    if (!queue_dht || !queue_mpu || !sem_led) {
-        ESP_LOGE(TAG, "Failed to create queues/semaphores");
+    if (!queue_mpu) {
+        ESP_LOGE(TAG, "Failed to create queue");
         return;
     }
 
+    // Inicializar sensores
     mpu6050_create(&mpu);
-    dht22_create(&dht);
 
     if (led_control_init(&led, GPIO_NUM_25, GPIO_NUM_26, GPIO_NUM_27) != 0)
         ESP_LOGE(TAG, "LED control init failed");
-    if (mpu.init(&mpu) != 0) ESP_LOGE(TAG, "MPU6050 init failed");
-    if (dht.init(&dht) != 0) ESP_LOGE(TAG, "DHT22 init failed");
+    
+    if (mpu6050_init(&mpu) != 0) 
+        ESP_LOGE(TAG, "MPU6050 init failed");
 
-    //  Tarea         | Prio | Core | Stack
-    //  task_mpu      |  5   |  1   | 4 KB   ← sensores en core dedicado
-    //  task_dht      |  3   |  1   | 2 KB
-    //  task_led      |  2   |  1   | 2 KB
-    //  task_mqtt     |  4   |  0   | 6 KB   ← WiFi/MQTT en core 0
+    // Crear tareas
     xTaskCreatePinnedToCore(task_mpu,  "task_mpu",  4096, NULL, 5, NULL, 1);
-    xTaskCreatePinnedToCore(task_dht,  "task_dht",  2048, NULL, 3, NULL, 1);
     xTaskCreatePinnedToCore(task_led,  "task_led",  2048, NULL, 2, NULL, 1);
     xTaskCreatePinnedToCore(task_mqtt, "task_mqtt", 6144, NULL, 4, NULL, 0);
 

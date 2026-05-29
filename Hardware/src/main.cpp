@@ -151,21 +151,59 @@ static void task_mpu(void *arg) {
 }
 
 static void task_led(void *arg) {
-    uint8_t led_state = 0;
+    // ─── Patrones de parpadeo por zona de dB ───────────────────────────────
+    // Cada patrón es una secuencia de tiempos ON/OFF en ms (termina en 0)
+    typedef struct {
+        uint8_t  db_min;
+        uint8_t  db_max;
+        const char *name;
+        uint32_t pattern[16]; // ON, OFF, ON, OFF ... 0=fin
+    } BlinkZone;
+
+    static const BlinkZone zones[] = {
+        {   0,  40, "SILENCIO",
+            { 50, 1950, 0 }                                          // pulso corto cada 2 s
+        },
+        {  41,  60, "BAJO",
+            { 200, 800, 0 }                                          // parpadeo lento 1 Hz
+        },
+        {  61,  75, "MEDIO",
+            { 150, 350, 0 }                                          // parpadeo medio ~2 Hz
+        },
+        {  76,  89, "ALTO",
+            { 80, 120, 0 }                                           // parpadeo rápido ~5 Hz
+        },
+        {  90, 100, "MUY ALTO",
+            { 25, 25, 0 }                                            // ráfaga ultra-rápida 20 Hz
+        },
+        { 101, 109, "PELIGROSO",
+            { 20, 20, 20, 20, 20, 20, 300, 0 }                      // ráfaga triple + pausa
+        },
+        { 110, 255, "CRITICO",
+            { 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 500, 0 }     // ráfaga x5 + pausa larga
+        },
+    };
+    static const int NUM_ZONES = sizeof(zones) / sizeof(zones[0]);
 
     while (1) {
-        uint8_t db = current_db_level;
+        // Encontrar zona actual basada en db_level
+        const BlinkZone *zone = NULL;
+        for (int i = 0; i < NUM_ZONES; i++) {
+            if (current_db_level >= zones[i].db_min && 
+                current_db_level <= zones[i].db_max) {
+                zone = &zones[i];
+                break;
+            }
+        }
 
-        uint32_t half_ms = (db >= 120) ? 50 : 800 - ((uint32_t)db * 750 / 120);
-        if (half_ms < 50)  half_ms = 50;
-        if (half_ms > 800) half_ms = 800;
-
-        led_state ^= 1;
-        gpio_set_level(GPIO_NUM_2, led_state);
-
-        ESP_LOGD(TAG, "LED blink: %d dB → half-period %lu ms", db, half_ms);
-
-        vTaskDelay(pdMS_TO_TICKS(half_ms));
+        if (zone) {
+            // Ejecutar patrón de parpadeo
+            for (int i = 0; zone->pattern[i] != 0; i++) {
+                uint8_t state = (i % 2 == 0) ? 1 : 0;  // ON si índice par, OFF si impar
+                led_control_set(&led, state);
+                vTaskDelay(pdMS_TO_TICKS(zone->pattern[i]));
+            }
+        }
     }
 }
 
